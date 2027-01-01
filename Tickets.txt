@@ -1,0 +1,215 @@
+OPS-2041: Checkout returns 502 errors after release 2.8
+Date: 2026-03-04 | Priority: P1 | Service: payment-api | Status: Resolved
+Reported by: Customer support
+Description: Customers started seeing "502 Bad Gateway" on the checkout page about 20 minutes after we deployed release 2.8. Around 1 in 3 payments failed. Refreshing the page sometimes worked.
+Investigation: The payment-api pods had restarted 14 times in one hour. kubectl describe pod showed "Last State: Terminated, Reason: OOMKilled, Exit Code: 137". Memory use climbed every time a customer downloaded an invoice.
+Root cause: Release 2.8 added PDF invoices. Each PDF is built in memory, and the pods still had the old limit of 256Mi.
+Resolution: Raised the memory limit from 256Mi to 512Mi and restarted the deployment. Errors stopped within 5 minutes. Added an alert for memory use above 80 percent.
+Resolved by: Priya Nair
+
+OPS-2047: Users cannot log in, "certificate has expired"
+Date: 2026-03-09 | Priority: P1 | Service: auth-service | Status: Resolved
+Reported by: Monitoring alert
+Description: All logins failed from 00:00 UTC. The web app showed "Something went wrong" and the mobile app kept returning to the login screen. Users who were already logged in were not affected.
+Investigation: The API gateway logs were full of "x509: certificate has expired or is not yet valid". cert-manager had tried to renew the certificate for two weeks and failed every time.
+Root cause: cert-manager uses a DNS API token to prove that we own the domain. That token had expired, so the renewal never finished.
+Resolution: Created a new DNS API token, updated the secret and renewed the certificate manually. Logins worked again at 00:47 UTC. Added an alert that fires 14 days before any certificate expires.
+Resolved by: Omar Haddad
+
+OPS-2052: CI builds fail with "no space left on device"
+Date: 2026-03-12 | Priority: P2 | Service: ci-runner-02 | Status: Resolved
+Reported by: Backend team
+Description: Every build on ci-runner-02 failed during the Docker build step. Builds on ci-runner-01 were fine. Two teams could not release.
+Investigation: df -h showed the disk at 100 percent. Old Docker images and build cache were using 180 GB.
+Root cause: Every build creates new image layers, and nothing on that runner ever deleted the old ones.
+Resolution: Ran docker system prune -af to free the space and restarted the failed builds. Added a job that cleans images older than 7 days every night on all runners.
+Resolved by: Sam Carter
+
+OPS-2058: New users do not receive the welcome email
+Date: 2026-03-17 | Priority: P2 | Service: notification-service | Status: Resolved
+Reported by: Marketing
+Description: Signups looked normal, but no welcome emails had been sent since the previous afternoon. Password reset emails were missing too.
+Investigation: The service logs showed "401 Unauthorized" from the email provider on every request. The API key had been rotated the day before as part of a security review.
+Root cause: The new key was saved in the password manager, but the Kubernetes secret mail-api-key still had the old one.
+Resolution: Updated the secret and restarted the pods, because they only read the key when they start. Sent the 312 missed emails again from the queue. Added this secret to the key rotation checklist.
+Resolved by: Priya Nair
+
+OPS-2063: Customers charged twice for the same order
+Date: 2026-03-23 | Priority: P1 | Service: payment-api | Status: Resolved
+Reported by: Finance
+Description: Finance found 37 orders with two charges. All of them were placed between 18:00 and 19:30 UTC, when the site was busy.
+Investigation: The payment provider was slow that evening and took 6 to 9 seconds to reply. Our client stops waiting after 5 seconds and sends the request again. In all 37 cases, both requests succeeded.
+Root cause: Our retry sent a completely new payment request, so the provider could not tell that it was a duplicate.
+Resolution: Refunded all 37 customers. Every payment request now carries an idempotency key based on the order ID, so a repeated request returns the first result. Raised the timeout to 15 seconds.
+Resolved by: Omar Haddad
+
+OPS-2069: API errors, "FATAL: sorry, too many clients already"
+Date: 2026-03-30 | Priority: P1 | Service: orders-db | Status: Resolved
+Reported by: Monitoring alert
+Description: Around half of all API requests failed with a 500 error. The database server itself had normal CPU and memory.
+Investigation: pg_stat_activity showed 200 open connections, which is our limit. 164 of them were idle and came from the new export-worker.
+Root cause: export-worker opened a new database connection for every job and never closed it.
+Resolution: Stopped the worker to free the connections, and the API recovered right away. Fixed the worker to reuse connections, and put PgBouncer in front of the database with a pool of 20 connections per service.
+Resolved by: Lena Fischer
+
+OPS-2074: Product images show 403 on the website and app
+Date: 2026-04-02 | Priority: P2 | Service: cdn | Status: Resolved
+Reported by: Customer support
+Description: Product photos were broken for some visitors and fine for others. The number of complaints grew during the day.
+Investigation: Images that were still in the CDN cache loaded normally. Anything that had to come from the storage bucket returned "403 Forbidden".
+Root cause: A security change that morning blocked all public access to the bucket. The CDN was reading the files as a public user, so it was blocked too.
+Resolution: Kept the bucket private and gave read access only to the CDN. Cleared the CDN cache so the old errors disappeared. All images were back in 10 minutes.
+Resolved by: Sam Carter
+
+OPS-2080: Cloud bill is three times higher than last month
+Date: 2026-04-07 | Priority: P3 | Service: cloud-account | Status: Resolved
+Reported by: Finance
+Description: The forecast for this month was 12,600 dollars. We normally pay about 4,100 dollars. No new product had been launched.
+Investigation: The cost report showed 60 large servers in the test account. They had been running for 9 days with almost no CPU use.
+Root cause: The servers were created for a load test. The script that deletes them failed at the end, and nobody noticed.
+Resolution: Deleted the 60 servers. Test servers now need an expiry tag, and a job deletes them after 4 hours. Added a budget alert at 5,000 dollars.
+Resolved by: Daniel Kim
+
+OPS-2086: Search still shows products that were deleted
+Date: 2026-04-13 | Priority: P3 | Service: search-indexer | Status: Resolved
+Reported by: Catalog team
+Description: Products removed last week still appeared in the search results. Clicking on them opened a 404 page.
+Investigation: The nightly index job had not finished successfully for 6 days. Its pods were in the state "ImagePullBackOff".
+Root cause: The password for our container registry was changed, and this job still used the old one. Nobody knew, because the job had no failure alert.
+Resolution: Updated the registry secret and ran the index job manually. Results were correct after 25 minutes. Added an alert for any scheduled job that fails twice in a row.
+Resolved by: Sam Carter
+
+OPS-2091: Monthly report export fails with 504 Gateway Timeout
+Date: 2026-04-20 | Priority: P2 | Service: reporting-api | Status: Resolved
+Reported by: Enterprise customer
+Description: A large customer could not download the monthly report. The page loaded for exactly one minute and then showed "504 Gateway Timeout". Smaller customers had no problem.
+Investigation: The report query took 94 seconds for this customer. The ingress stops waiting after 60 seconds.
+Root cause: The query scanned the whole orders table, because there was no index on customer_id and created_at.
+Resolution: Added the missing index, and the query dropped to 3 seconds. Large exports now run in the background, and the customer gets an email with a download link.
+Resolved by: Lena Fischer
+
+OPS-2095: Website is slow every Monday morning
+Date: 2026-04-27 | Priority: P2 | Service: orders-db | Status: Resolved
+Reported by: Several teams
+Description: Pages took 10 to 15 seconds to load every Monday between 08:00 and 09:00 UTC. The rest of the week was normal.
+Investigation: Database CPU was at 96 percent during that hour. The slowest query came from the weekly sales report, not from the website.
+Root cause: The sales report started at 08:00 UTC on Monday and ran on the same database that serves the website.
+Resolution: Moved the report to the read replica and scheduled it for Sunday at 03:00 UTC. The next Monday, pages loaded in under 1 second.
+Resolved by: Lena Fischer
+
+OPS-2102: New pods stuck in Pending after scaling up
+Date: 2026-05-05 | Priority: P2 | Service: kubernetes | Status: Resolved
+Reported by: Backend team
+Description: We scaled catalog-api from 6 to 12 pods before a sale. Only 7 pods started, and the rest stayed in Pending for 30 minutes.
+Investigation: The pod events said "0/6 nodes are available: 6 Insufficient cpu". The cluster was already at its maximum of 6 nodes. Real CPU use on the nodes was only 22 percent.
+Root cause: Every catalog-api pod asked for 2 full CPUs but used about a fifth of one. Kubernetes reserves what a pod asks for, not what it uses.
+Resolution: Lowered the CPU request from 2 to 500m and raised the maximum number of nodes from 6 to 10. All 12 pods started in 2 minutes.
+Resolved by: Daniel Kim
+
+OPS-2108: Random "could not resolve host" errors between services
+Date: 2026-05-11 | Priority: P2 | Service: kubernetes | Status: Resolved
+Reported by: Monitoring alert
+Description: Different services failed for a few seconds at a time with "could not resolve host". It happened mostly during busy hours and never in the test environment.
+Investigation: The CoreDNS pods were hitting their CPU limit. DNS replies that normally take 2 ms were taking more than 5 seconds.
+Root cause: We still had 2 CoreDNS pods, but the cluster had grown from 20 services to 85.
+Resolution: Scaled CoreDNS from 2 to 4 pods, removed the CPU limit and turned on DNS caching on every node. No failed lookups since then.
+Resolved by: Omar Haddad
+
+OPS-2113: Shopping carts are empty after a few minutes
+Date: 2026-05-18 | Priority: P1 | Service: redis | Status: Resolved
+Reported by: Customer support
+Description: Customers added products to the cart, and a few minutes later the cart was empty. Some customers were also logged out.
+Investigation: Redis was using all of its 4 GB of memory and was deleting about 900 keys per second to make space.
+Root cause: Sessions, carts and the product cache were all in the same Redis. A new feature filled the cache, and Redis deleted carts and sessions to make room.
+Resolution: Moved sessions and carts to their own Redis, which never deletes keys on its own. The cache can still delete old keys. Added an alert at 75 percent memory.
+Resolved by: Priya Nair
+
+OPS-2119: Partner webhooks fail after network maintenance
+Date: 2026-05-25 | Priority: P2 | Service: webhook-sender | Status: Resolved
+Reported by: Partner
+Description: Two partners stopped receiving order updates after our maintenance on Saturday night. Other partners still received them.
+Investigation: Requests to these two partners timed out. Both of them only accept traffic from IP addresses that they have approved.
+Root cause: We replaced the NAT gateway during the maintenance, and the new one had a different public IP address.
+Resolution: Attached the old static IP address to the new gateway and sent the 1,840 failed webhooks again. Added the list of partners with IP rules to the maintenance checklist.
+Resolved by: Daniel Kim
+
+OPS-2124: Older versions of the mobile app cannot connect
+Date: 2026-06-01 | Priority: P1 | Service: api-gateway | Status: Resolved
+Reported by: App store reviews
+Description: About 8 percent of mobile users saw "No internet connection", even though their internet was working. All of them used app version 4.1 or older.
+Investigation: The gateway logs showed failed TLS handshakes with "unsupported protocol version".
+Root cause: A security change allowed only TLS 1.3. App version 4.1 and older support only TLS 1.2.
+Resolution: Turned TLS 1.2 on again with strong ciphers only. Users could connect right away. We will remove TLS 1.2 when fewer than 1 percent of users have the old app.
+Resolved by: Omar Haddad
+
+OPS-2130: Database disk is 97 percent full and growing
+Date: 2026-06-08 | Priority: P1 | Service: orders-db | Status: Resolved
+Reported by: Monitoring alert
+Description: Disk use on the main database grew by 40 GB per day. At that speed, we had about 6 hours before the database would stop.
+Investigation: The tables had not grown. The pg_wal folder was using 310 GB.
+Root cause: We had removed an old read replica the week before, but its replication slot was still there. PostgreSQL kept every WAL file for a replica that no longer existed.
+Resolution: Removed the unused slot with pg_drop_replication_slot. Disk use dropped to 41 percent after the next checkpoint. Set max_slot_wal_keep_size to 50 GB so this cannot fill the disk again.
+Resolved by: Lena Fischer
+
+OPS-2136: Terraform plan wants to delete the production load balancer
+Date: 2026-06-15 | Priority: P2 | Service: infrastructure | Status: Resolved
+Reported by: Platform team
+Description: A small pull request that only renamed a module showed "1 to add, 1 to destroy" for the production load balancer. The reviewer stopped it before it was applied.
+Investigation: No settings of the load balancer had changed. Only its address in the Terraform state was different.
+Root cause: Terraform saw the renamed module as a new resource and planned to delete the old one.
+Resolution: Added a moved block that maps the old name to the new one, and the plan then showed no changes. Added prevent_destroy to the load balancer and the databases.
+Resolved by: Daniel Kim
+
+OPS-2141: Invoices show the wrong date
+Date: 2026-06-22 | Priority: P3 | Service: billing-service | Status: Resolved
+Reported by: Enterprise customer
+Description: Some invoices showed the day before the real purchase date. This caused problems for customers who close their books at the end of the month.
+Investigation: It only happened for purchases made in the first hours of the day, in time zones ahead of UTC.
+Root cause: The purchase time was stored in UTC, and the invoice printed the UTC date without converting it to the customer's time zone.
+Resolution: Invoices now convert the time to the time zone of the customer's account. Created 214 corrected invoices and emailed them to the customers.
+Resolved by: Priya Nair
+
+OPS-2147: Order confirmations arrive 45 minutes late
+Date: 2026-06-30 | Priority: P1 | Service: order-consumer | Status: Resolved
+Reported by: Customer support
+Description: Customers paid for an order but got the confirmation 45 minutes later. Many of them contacted support or tried to order again.
+Investigation: The Kafka consumer group had 260,000 messages waiting. The logs showed the consumers leaving and joining the group again and again.
+Root cause: Each consumer took 500 messages at a time. A slow external call made each batch take more than 5 minutes, so Kafka thought the consumer was dead and gave its work to another one.
+Resolution: Lowered max.poll.records from 500 to 100 and added a 2 second timeout to the external call. The queue was empty after 25 minutes.
+Resolved by: Sam Carter
+
+OPS-2152: Cloud access key found in a public GitHub repository
+Date: 2026-07-06 | Priority: P1 | Service: security | Status: Resolved
+Reported by: Automated email from the cloud provider
+Description: The cloud provider warned us that one of our access keys was visible in a public repository.
+Investigation: A developer had pushed a personal demo project that included a .env file with a real key. The key had been public for 38 minutes. The audit logs showed no unknown activity.
+Root cause: The .env file was not listed in .gitignore, and nothing checked for secrets before the push.
+Resolution: Disabled the key 12 minutes after the warning and created a new one. Removed the file from the Git history. Secret scanning now runs before every commit and in every pull request.
+Resolved by: Omar Haddad
+
+OPS-2158: Deployments fail with "toomanyrequests" when pulling images
+Date: 2026-07-13 | Priority: P2 | Service: kubernetes | Status: Resolved
+Reported by: Frontend team
+Description: New deployments failed on several nodes with "ImagePullBackOff". Running services were not affected.
+Investigation: The pod events showed "toomanyrequests: You have reached your pull rate limit" from Docker Hub.
+Root cause: All nodes share one public IP address and pull public images without logging in. A big deployment used up the limit for everybody.
+Resolution: Copied the 9 public images that we use to our own registry and updated the deployments. Nodes no longer pull from Docker Hub.
+Resolved by: Sam Carter
+
+OPS-2163: Customers cannot upload files larger than 10 MB
+Date: 2026-07-20 | Priority: P3 | Service: upload-api | Status: Resolved
+Reported by: Customer support
+Description: Uploads failed with "413 Request Entity Too Large". The help page says that files up to 50 MB are allowed.
+Investigation: The request never reached upload-api. It was rejected by the NGINX ingress.
+Root cause: The new ingress was created with proxy-body-size set to 10m. The old one had 50m.
+Resolution: Set proxy-body-size to 50m for upload-api. Added a test that uploads a 45 MB file after every release.
+Resolved by: Daniel Kim
+
+OPS-2169: Database backups are empty
+Date: 2026-07-27 | Priority: P1 | Service: backup-job | Status: Resolved
+Reported by: Quarterly restore test
+Description: During the restore test, we found that the backup files from the last 11 days had a size of 0 bytes. No alert had been sent.
+Investigation: The backup log showed "pg_dump: error: aborting because of server version mismatch". The problem started on the day we upgraded the database to PostgreSQL 17.
+Root cause: The backup container still had pg_dump 16, which cannot back up a newer server. The script ignored the error and uploaded an empty file.
+Resolution: Updated the backup container to version 17 and took a full backup right away. The job now fails if pg_dump fails or if the file is smaller than expected. We now test a restore every week.
+Resolved by: Lena Fischer
